@@ -1,4 +1,4 @@
-# pm-hierarchy
+# jarvis-shared
 
 A small, model-agnostic way to run many AI coding sessions as one organisation: one general PM, one PM per
 client or project, and workers below them. It uses plain files and tmux, so any better model or tool can be
