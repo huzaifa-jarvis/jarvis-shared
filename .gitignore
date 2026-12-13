@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+state/
+loops.md
+loops.md.bak
+pm/*/
+!pm/example/
+.env
+*.env
+keys*

@@ -1,0 +1,203 @@
+#!/usr/bin/env python3
+"""Safe writer for loops.md and DECISIONS.md. One writer at a time (file lock)."""
+import sys, os, re, fcntl, datetime, argparse
+
+HOME = os.environ.get("PM_HOME") or os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+LOOPS = os.path.join(HOME, "loops.md")
+DECISIONS = os.path.join(HOME, "DECISIONS.md")
+LOCK = os.path.join(HOME, "state", "loops.lock")
+COLS = ["#", "Project", "Item", "Done when", "Status", "Next step", "Touched"]
+# Loops file v2 (2026): four extra columns at the END, so old 7-cell rows stay valid. Off switch: state/loops-v2-off
+# (then the new flags are ignored, no .bak is made; rows already holding the fields keep them untouched).
+COLS_V2 = COLS + ["Owner", "Kind", "Due", "PM"]
+KINDS = ("order", "question", "waiting", "other")
+V2_SWITCH = os.path.join(HOME, "state", "loops-v2-off")
+
+
+def v2_on():
+    return not os.path.exists(V2_SWITCH)
+STALE_DAYS = 14
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "lib"))
+try:
+    import jpm   # PM step 4: client PMs (switch state/use.clientpms; absent = everything as before)
+except Exception:
+    jpm = None
+
+
+def pm_gate(args, rows):
+    """Who may change whose loops. Runs INSIDE the lock, before anything is written. Returns the actor tag, or None
+    when client PMs are off. Exits (nothing written) when the rule is broken. Read-only commands only filter."""
+    if jpm is None or not jpm.on(HOME):
+        return None
+    who = jpm.actor()
+    cfg = jpm.clients(HOME)
+    known = set(cfg) | {jpm.GENERAL}
+    new = (getattr(args, "pm", None) or "").strip().lower() or None
+    if new and cfg and new not in known:   # a typo would hide a loop from every PM; an empty config skips this check
+        sys.exit(f"No PM called '{new}'. Known: {', '.join(sorted(known))}")
+    if who == jpm.GENERAL or args.cmd in ("decide",):
+        return who
+    if args.cmd in ("list", "stale"):
+        if new and new != who:
+            sys.exit(f"You are the {who} PM: you see only your own loops (ask the General PM (Alpha), about others).")
+        return who
+    if not v2_on():
+        sys.exit("Loops v2 is off (state/loops-v2-off), so loops cannot carry a PM tag: client PMs cannot write.")
+    if args.cmd == "add":
+        if new and new != who:
+            sys.exit(f"You are the {who} PM: you may add loops only for yourself. Passing work to another PM is the General PM's job.")
+        args.pm = who                       # a client PM's new loop is always its own
+        return who
+    r = find(rows, args.n)
+    tag = jpm.row_pm(r[10])
+    if not jpm.may_change(who, tag):
+        sys.exit(f"Item #{args.n} belongs to the {tag} PM, not to you ({who}). Nothing changed. Ask the General PM (Alpha) to move it.")
+    if new and not jpm.may_set_pm(who, tag, new):
+        sys.exit(f"You are the {who} PM: only the General PM (Alpha) may pass item #{args.n} to another PM. Nothing changed.")
+    return who
+
+
+def today():
+    return datetime.date.today().isoformat()
+
+
+def clean(s):
+    return re.sub(r"\s+", " ", (s or "").replace("|", "/")).strip()
+
+
+def read():
+    head, rows = [], []
+    for line in open(LOOPS, encoding="utf-8").read().splitlines():
+        m = re.match(r"^\|\s*(\d+)\s*\|", line)
+        if m:
+            cells = [c.strip() for c in line.strip().strip("|").split("|")]
+            cells += [""] * (len(COLS_V2) - len(cells))
+            rows.append(cells[: len(COLS_V2)])
+        else:
+            head.append(line)
+    return head, rows
+
+
+def upgrade_head(head):
+    """Header and separator rows get the four v2 columns once (old files have 7)."""
+    out = []
+    for line in head:
+        if line.startswith("| # |") and "Owner" not in line:
+            line = line.rstrip() + " Owner | Kind | Due | PM |"
+        elif re.match(r"^\|[-| ]+\|\s*$", line) and line.count("|") == 8:
+            line = line.rstrip() + "---|---|---|---|"
+        out.append(line)
+    return out
+
+
+def write(head, rows):
+    while head and not head[-1].strip():
+        head.pop()
+    if v2_on():
+        head = upgrade_head(head)
+        try:   # rolling backup, one deep; a failure here must never stop the write
+            import shutil; shutil.copy2(LOOPS, LOOPS + ".bak")
+        except Exception:
+            pass
+        out = head + ["| " + " | ".join((c or "-") if i >= 7 else c for i, c in enumerate(r)) + " |" for r in rows]
+    else:   # old shape: rows that never had the new fields stay 7 cells wide
+        out = head + ["| " + " | ".join(r if any(r[7:]) else r[:7]) + " |" for r in rows]
+    tmp = LOOPS + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write("\n".join(out) + "\n")
+    os.replace(tmp, LOOPS)
+
+
+def find(rows, n):
+    for r in rows:
+        if r[0] == str(n):
+            return r
+    sys.exit(f"No item #{n}")
+
+
+def main():
+    p = argparse.ArgumentParser(prog="loop")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    a = sub.add_parser("add"); a.add_argument("title"); a.add_argument("--done", default=""); a.add_argument("--project", default="-"); a.add_argument("--next", default="write brief")
+    u = sub.add_parser("update"); u.add_argument("n", type=int); u.add_argument("--status"); u.add_argument("--next"); u.add_argument("--done")
+    for sp in (a, u):   # v2 fields: owner = "<session id> <title>", kind, due (YYYY-MM-DD), pm tag
+        sp.add_argument("--owner"); sp.add_argument("--kind", choices=KINDS); sp.add_argument("--due"); sp.add_argument("--pm")
+    d = sub.add_parser("done"); d.add_argument("n", type=int)
+    t = sub.add_parser("touch"); t.add_argument("n", type=int)
+    ls = sub.add_parser("list"); st = sub.add_parser("stale")
+    for sp in (ls, st): sp.add_argument("--pm", help="only loops of this PM (client PMs: always only their own)")
+    dc = sub.add_parser("decide"); dc.add_argument("what"); dc.add_argument("why"); dc.add_argument("--review", action="store_true")
+    args = p.parse_args()
+
+    os.makedirs(os.path.dirname(LOCK), exist_ok=True)
+    with open(LOCK, "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        head, rows = read() if args.cmd != "decide" else ([], [])
+        who = pm_gate(args, rows)
+        if args.cmd in ("list", "stale"):   # a client PM sees only its own rows; the General PM may filter with --pm
+            want = who if who not in (None, "general") else ((args.pm or "").strip().lower() or None)
+            if want and jpm is not None:
+                rows = [r for r in rows if jpm.row_pm(r[10]) == want]
+        if args.cmd == "decide":
+            if who not in (None, "general"):
+                args.what = f"[{who} PM] {args.what}"
+            with open(DECISIONS, "a", encoding="utf-8") as f:
+                f.write(f"| {today()} | {clean(args.what)} | {clean(args.why)} | {'**REVIEW**' if args.review else ''} |\n")
+            print("Decision logged" + (" (marked for review)" if args.review else ""))
+            return
+        v2 = {}
+        if args.cmd in ("add", "update") and (args.owner or args.kind or args.due or args.pm):
+            if not v2_on():
+                print("(loops v2 is off: owner/kind/due/pm ignored)")
+            else:
+                if args.due:
+                    try: datetime.date.fromisoformat(args.due)
+                    except ValueError: sys.exit("--due must be YYYY-MM-DD")
+                v2 = {7: args.owner, 8: args.kind, 9: args.due, 10: args.pm}
+                v2 = {i: clean(v) for i, v in v2.items() if v}
+        if args.cmd == "add":
+            n = max([int(r[0]) for r in rows] + [0]) + 1
+            rows.append([str(n), clean(args.project) or "-", clean(args.title), clean(args.done), "open", clean(args.next), today()] + [""] * 4)
+            for i, v in v2.items(): rows[-1][i] = v
+            write(head, rows); print(f"Item #{n} added")
+        elif args.cmd == "update":
+            r = find(rows, args.n)
+            if args.status: r[4] = clean(args.status)
+            if args.next is not None: r[5] = clean(args.next)
+            if args.done: r[3] = clean(args.done)
+            for i, v in v2.items(): r[i] = v
+            r[6] = today(); write(head, rows); print(f"Item #{args.n} updated")
+        elif args.cmd == "done":
+            r = find(rows, args.n); r[4] = "DONE (checked)"; r[5] = "-"; r[6] = today()
+            write(head, rows); print(f"Item #{args.n} marked done")
+            if os.environ.get("PM_LOOP_SPEAK", "1") == "1":   # spoken in the background; never delays the boss
+                import subprocess
+                try:
+                    subprocess.Popen([os.path.join(HOME, "bin", "say"), f"Item {args.n} is done and checked."],
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+                                     env=dict(os.environ, PM_SPEAKER="watch"))   # a status line: waits behind his live talk
+                except Exception:
+                    pass
+        elif args.cmd == "touch":
+            r = find(rows, args.n); r[6] = today(); write(head, rows); print(f"Item #{args.n} touched")
+        elif args.cmd == "list":
+            live = [r for r in rows if not r[4].startswith("DONE")]
+            for r in live:
+                extra = "".join(f" | {k}: {v}" for k, v in zip(("owner", "kind", "due", "pm"), r[7:]) if v and v != "-") if v2_on() else ""
+                print(f"#{r[0]} [{r[1]}] {r[2]} | {r[4]} | next: {r[5]} | {r[6]}{extra}")
+            print(f"{len(live)} open, {len(rows) - len(live)} done")
+        elif args.cmd == "stale":
+            cut = datetime.date.today() - datetime.timedelta(days=STALE_DAYS)
+            n = 0
+            for r in rows:
+                try:
+                    old = datetime.date.fromisoformat(r[6]) < cut
+                except ValueError:
+                    old = False
+                if old and not r[4].startswith("DONE"):
+                    n += 1; print(f"#{r[0]} {r[2]} (untouched since {r[6]}): needs the owner's OK before restarting")
+            print(f"{n} stale")
+
+
+if __name__ == "__main__":
+    main()

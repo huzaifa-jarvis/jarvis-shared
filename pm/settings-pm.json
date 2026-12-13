@@ -1,0 +1,15 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$PM_REPO/bin/pm\" inbox --stop-hook",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

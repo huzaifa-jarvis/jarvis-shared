@@ -1,0 +1,589 @@
+#!/usr/bin/env python3
+"""Client PMs (PM step 4, 2026). The General PM is the Alpha session itself; this never starts a second boss.
+  pm list                      the client PMs written in pm/<tag>/role.md (name, folder, model, what work is theirs)
+  pm status                    is each client PM session up (tmux session pm-<tag>), since when
+  pm overview                  for the General PM: one line per PM with open, asking, stuck, overdue loops
+  pm prompt <client>           print the rules a client PM is started with (pm/PM.md + New rules + its role file +
+                               its files, its named team and any inherited rulebook, e.g. a shared rulebook for one client)
+  pm assign <client> "<task>" --done "<done when>" [--brief briefs/<file>]
+                               the General PM hands a task down: a loop tagged to that client plus an entry in its inbox
+                               (pm/<tag>/inbox.md). Says whether that PM is running; never starts it. If it runs and is idle it is woken with one line typed
+                               into its window (PM_NUDGE=0 turns that off); if mid-turn it sees the task at turn end.
+  pm inbox [<client>] [--take <item>]
+                               a client PM reads its own inbox and marks a task taken; the boss may read any client's.
+  pm new <project> --dir <folder> [--name N] [--work W]
+                               Alpha writes pm/<project>/role.md for a new Beta (inactive until he says yes).
+  pm start <client> [--dry-run] [--overnight]
+                               start that client's PM in its own tmux session `pm-<tag>` (Sonnet medium by default),
+                               with PM_TAG=<tag> so bin/loop lets it change only its own loops. --dry-run shows the
+                               exact command and writes nothing. Refused when the Beta has no inbox task and no open loop.
+Switch: state/use.clientpms (absent = `pm start` and `pm assign` refuse; list/status/overview only read). STOP file = no start.
+No quiet hours (builds and PM starts can happen any time). Runs at nice 15. It never stops or restarts any session, types into one only to wake an idle Beta after `assign`, and never touches the boss's tmux session `alpha`."""
+import sys, os, re, json, time, shutil, shlex, datetime, subprocess, fcntl
+
+sys.dont_write_bytecode = True
+HOME = os.environ.get("PM_HOME") or os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+REPO = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+sys.path.insert(0, os.path.join(REPO, "lib"))
+import jpm
+
+STATE = os.path.join(HOME, "state", "pm")
+TMUX = os.environ.get("PM_TMUX", "tmux")
+BOSS_SESSION = os.environ.get("PM_BOSS_SESSION", "alpha")
+FIRST_PROMPT = "Start of day. Follow the startup routine in your PM instructions now."
+try:
+    os.nice(15)
+except Exception:
+    pass
+
+
+def claude_bin():
+    c = os.environ.get("PM_CLAUDE")
+    if c:
+        return c
+    extra = [os.path.expanduser("~/.local/bin"), "/usr/local/bin", "/usr/bin"]
+    return shutil.which("claude", path=os.pathsep.join([os.environ.get("PATH", "")] + extra)) or "claude"
+
+
+def session_name(tag):
+    return f"pm-{tag}"
+
+
+def tmux(*a, timeout=10):
+    return subprocess.run([TMUX, *a], capture_output=True, text=True, timeout=timeout)
+
+
+def session_up(tag):
+    try:
+        return tmux("has-session", "-t", "=" + session_name(tag)).returncode == 0
+    except Exception:
+        return False
+
+
+def state_of(tag):
+    try:
+        return json.load(open(os.path.join(STATE, f"{tag}.json")))
+    except Exception:
+        return {}
+
+
+def read_rows():
+    rows = []
+    try:
+        for line in open(os.path.join(HOME, "loops.md"), encoding="utf-8").read().splitlines():
+            if re.match(r"^\|\s*\d+\s*\|", line):
+                c = [x.strip() for x in line.strip().strip("|").split("|")]
+                rows.append((c + [""] * 11)[:11])
+    except FileNotFoundError:
+        pass
+    return rows
+
+
+def new_rules():
+    """The dated lines under '## New rules' in the boss's CLAUDE.md: standing rules every PM must also follow."""
+    try:
+        text = open(os.path.join(HOME, "CLAUDE.md"), encoding="utf-8").read()
+    except Exception:
+        return ""
+    m = re.search(r"^## New rules.*?\n(.*?)(?=^## |\Z)", text, re.S | re.M)
+    lines = [l for l in (m.group(1) if m else "").splitlines() if re.match(r"^- \d", l)]
+    return "\n".join(lines)
+
+
+AGENTS = os.path.expanduser(os.environ.get("PM_AGENTS_DIR", "~/.claude/agents"))   # env var: tests
+INHERIT_CAP = 16000        # characters of an inherited rulebook kept in the prompt
+
+
+def _path(p):
+    return os.path.expanduser(p or "")
+
+
+def strip_front(text):
+    m = re.match(r"^---\s*\n.*?\n---\s*\n?(.*)$", text, re.S)
+    return (m.group(1) if m else text).strip()
+
+
+def agent_desc(name):
+    """-> the agent's one-line description, or None when ~/.claude/agents/<name>.md is missing."""
+    try:
+        text = open(os.path.join(AGENTS, name + ".md"), encoding="utf-8").read(4000)
+    except Exception:
+        return None
+    m = re.search(r"^description:\s*(.+)$", text, re.M)
+    d = (m.group(1).strip() if m else "")
+    return d[:160] + ("..." if len(d) > 160 else "")
+
+
+def team(c):
+    return [t.strip() for t in (c.get("team") or "").split(",") if t.strip()]
+
+
+def files_block(c):
+    out = ["## Your files (your memory; read at start, keep current)"]
+    for key, what in (("status", "status file"), ("decisions", "decisions file"), ("plan", "plan")):
+        p = c.get(key)
+        if not p:
+            continue
+        miss = "" if os.path.exists(_path(p)) else " (does not exist yet: create it at your first start)"
+        out.append(f"- Your {what}: `{p}`{miss}")
+    if c.get("ids"):
+        out.append(f"- Decision IDs: `{c['ids']}-` followed by the next number (for example `{c['ids']}-001`).")
+    if len(out) == 1:
+        out.append("- Your role file names none: keep a status and a decisions file in the client folder's docs/.")
+    return "\n".join(out)
+
+
+def team_block(c):
+    names = team(c) or ["alpha-planner", "alpha-builder", "alpha-maker", "alpha-researcher", "alpha-reviewer", "alpha-verifier"]
+    out = ["## Your team (call them by these names; size the job first, section 7)"]
+    for n in names:
+        d = agent_desc(n)
+        out.append(f"- `{n}`: {d}" if d is not None else f"- `{n}`: NOT INSTALLED on this laptop, do not call it")
+    return "\n".join(out)
+
+
+def inherited(c):
+    p = c.get("inherit")
+    if not p:
+        return ""
+    try:
+        body = strip_front(open(_path(p), encoding="utf-8").read())
+    except Exception:
+        return f"## Your rulebook\n(`{p}` could not be read: work from the rules above and tell him once.)"
+    if len(body) > INHERIT_CAP:
+        body = body[:INHERIT_CAP] + "\n[... cut; read the rest in " + p + "]"
+    return (f"## Your rulebook (inherited in full from `{p}`)\n"
+            "Follow it. Where it says the main session launches the builders, you launch them yourself. Where it and the "
+            "rules above differ on safety (pushing, sending, money, secrets, other sessions), the rules above win.\n\n" + body)
+
+
+def combined(c):
+    parts = []
+    try:
+        parts.append(open(os.path.join(jpm.pm_dir(HOME), "PM.md"), encoding="utf-8").read().strip())
+    except Exception:
+        pass
+    nr = new_rules()
+    if nr:
+        parts.append("## His standing rules (dated, from the boss's CLAUDE.md; follow them, copy them into every brief)\n" + nr)
+    parts.append(f"# Your role (tag `{c['tag']}`, your loops carry PM = {c['tag']})\n" + c.get("body", ""))
+    parts.append(files_block(c))
+    parts.append(team_block(c))
+    inh = inherited(c)
+    if inh:
+        parts.append(inh)
+    return "\n\n".join(parts) + "\n"
+
+
+def prompt_summary(c, text):
+    """One-glance lines for --dry-run: what went into the prompt and what is missing."""
+    names = team(c)
+    missing = [n for n in names if agent_desc(n) is None]
+    lines = [f"Prompt: {len(text)} characters: PM rules, {len(new_rules().splitlines())} standing rules, role, files, "
+             f"team of {len(names) or 6}" + (f", rulebook from {c['inherit']}" if c.get("inherit") else "") + "."]
+    for key in ("status", "decisions", "plan"):
+        if c.get(key) and not os.path.exists(_path(c[key])):
+            lines.append(f"Note: the {key} file {c[key]} does not exist yet (the PM creates it at its first start).")
+    if missing:
+        lines.append("Warning: team members not installed: " + ", ".join(missing))
+    if c.get("inherit") and not os.path.exists(_path(c["inherit"])):
+        lines.append(f"Warning: the rulebook {c['inherit']} cannot be read.")
+    return lines
+
+
+def get(tag):
+    cfg = jpm.clients(HOME)
+    if tag not in cfg:
+        sys.exit(f"No client PM called '{tag}'. Known: {', '.join(cfg) or 'none'} (pm/<tag>/role.md).")
+    return cfg[tag]
+
+
+def cmd_list():
+    cfg = jpm.clients(HOME)
+    print(f"Client PMs {'ON' if jpm.on(HOME) else 'OFF (state/use.clientpms absent)'}; the General PM is Alpha (tmux `{BOSS_SESSION}`).")
+    for tag, c in cfg.items():
+        here = ("" if os.path.isdir(c["folder"]) else "  [folder missing]") + ("" if jpm.active(c) else "  [not active]")
+        print(f"{tag}: {c['name']} | folder {c['folder']}{here} | {c['model']} {c['effort']} | {c.get('work', '')}")
+    if not cfg:
+        print("(no clients: add pm/<tag>/role.md)")
+
+
+def inbox_text(tag):
+    new = [e["item"] for e in jpm.inbox(HOME, tag) if e["state"] == "new"]
+    return f"; inbox: {len(new)} not taken yet (#" + ", #".join(new) + ")" if new else ""
+
+
+def running_text(tag):
+    c = jpm.clients(HOME).get(tag, {})
+    if not session_up(tag):
+        return ("not active, " if c and not jpm.active(c) else "") + "PM session: not running" + inbox_text(tag)
+    s = state_of(tag).get("started", "")
+    return "PM session: up" + (f" since {s[11:16]} {s[:10]}" if s else "") + inbox_text(tag)
+
+
+def cmd_status():
+    print(f"Client PMs {'ON' if jpm.on(HOME) else 'OFF (state/use.clientpms absent)'}.")
+    print(f"general: Alpha (tmux `{BOSS_SESSION}`): " + ("up" if tmux_ok(BOSS_SESSION) else "not running"))
+    for tag, c in jpm.clients(HOME).items():
+        print(f"{tag}: {c['name']} ({c['model']} {c['effort']}): {running_text(tag)} (tmux `{session_name(tag)}`)")
+
+
+def tmux_ok(name):
+    try:
+        return tmux("has-session", "-t", "=" + name).returncode == 0
+    except Exception:
+        return False
+
+
+def session_verdicts():
+    """{item: event} for loops owned by a Claude session (lib/jsessionloop). Empty when that cannot be read in 5 s."""
+    try:
+        import jsessionloop as jl
+        out = subprocess.run([os.environ.get("PM_STATUS_CLAUDE", "claude"), "agents", "--json", "--all"],
+                             capture_output=True, text=True, timeout=5).stdout
+        return {n: ev for n, _, _, ev, _, _ in jl.judge_all(HOME, json.loads(out))}
+    except Exception:
+        return {}
+
+
+def cmd_overview(fast=False):
+    cfg = jpm.clients(HOME)
+    who = jpm.actor()
+    rows = read_rows()
+    if who != jpm.GENERAL:                    # a client PM sees only its own line
+        cfg = {k: v for k, v in cfg.items() if k == who}
+        rows = [r for r in rows if jpm.row_pm(r[10]) == who]
+    running = {t: running_text(t) for t in cfg}
+    lines = jpm.overview_lines(rows, cfg, running, {} if fast else session_verdicts())
+    if who != jpm.GENERAL:
+        lines = [l for l in lines if l.startswith(who + " ")]
+    print(f"PM overview {datetime.datetime.now():%H:%M} (client PMs {'ON' if jpm.on(HOME) else 'OFF'}):")
+    for l in lines:
+        print("  " + l)
+
+
+def quiet_now():
+    return False   # no quiet hours since 2026 (his word); kept so callers and --overnight still work
+
+
+def has_work(tag):
+    """A Beta starts only with something to do: a new inbox task or an open loop tagged to it."""
+    if any(e["state"] == "new" for e in jpm.inbox(HOME, tag)):
+        return True
+    return any(r[10] == tag and not r[4].lower().startswith(("done", "closed")) for r in read_rows())
+
+
+def cmd_start(tag, dry, overnight):
+    c = get(tag)
+    if jpm.actor() != jpm.GENERAL:
+        sys.exit(f"Only the General PM (Alpha) starts client PMs; you are the {jpm.actor()} PM.")
+    if not jpm.on(HOME) and not dry:
+        sys.exit("Client PMs are off. To switch on: touch $PM_HOME/state/use.clientpms (the owner's yes first).")
+    if os.path.exists(os.path.join(HOME, "STOP")) and not dry:
+        sys.exit("The STOP file is set: nothing new starts.")
+    if quiet_now() and not overnight and not dry:
+        sys.exit("Quiet hours (23:00 to 07:00): no PM starts now. Add --overnight only if he said 'overnight ok'.")
+    if not jpm.active(c) and not dry:
+        sys.exit(f"The {tag} PM is not active ('active: no' in {c['role_file']}). Set it to yes first, on the owner's yes.")
+    if session_name(tag) == BOSS_SESSION:
+        sys.exit("Refused: that name is the boss's session.")
+    if not os.path.isdir(c["folder"]):
+        sys.exit(f"The folder {c['folder']} does not exist; fix 'folder:' in {c['role_file']}.")
+    if not dry and not has_work(tag):
+        sys.exit(f"The {tag} PM has nothing to do: no task in its inbox and no open loop tagged {tag}. "
+                 f"Hand it one first: bin/pm assign {tag} \"<task>\" --done \"<done when>\"")
+    if session_up(tag):
+        sys.exit(f"The {tag} PM is already running (tmux `{session_name(tag)}`). Look at it with: tmux attach -t {session_name(tag)}")
+    sysfile = os.path.join(STATE, f"{tag}.system.md")
+    settings = os.path.join(jpm.pm_dir(HOME), "settings-pm.json")
+    claude = [claude_bin(), "--model", c["model"], "--effort", c["effort"], "--permission-mode", "auto",
+              "--name", f"{c['name']} PM", "--append-system-prompt-file", sysfile,
+              "--add-dir", os.path.join(HOME, "briefs")]
+    if os.path.exists(settings):
+        claude += ["--settings", settings]
+    claude += ["--", FIRST_PROMPT]
+    cmd = ["new-session", "-d", "-s", session_name(tag), "-c", c["folder"], "-e", f"PM_TAG={tag}", "-e", f"PM_REPO={REPO}",
+           " ".join(shlex.quote(x) for x in claude)]
+    text = combined(c)
+    if dry:
+        print(f"DRY RUN, nothing started, nothing written. Would write {sysfile} ({len(text)} characters) and run:")
+        print("  " + " ".join(shlex.quote(x) for x in [TMUX] + cmd))
+        for l in prompt_summary(c, text):
+            print(l)
+        if not jpm.on(HOME):
+            print("Client PMs are OFF (state/use.clientpms absent): a real start would be refused.")
+        if os.path.exists(os.path.join(HOME, "STOP")):
+            print("The STOP file is set: a real start would be refused.")
+        if not jpm.active(c):
+            print(f"The {tag} PM is not active (active: no): a real start would be refused.")
+        if not has_work(tag):
+            print(f"The {tag} PM has nothing to do (empty inbox, no open loop): a real start would be refused.")
+        return
+    os.makedirs(STATE, exist_ok=True)
+    tmp = sysfile + ".tmp"
+    open(tmp, "w", encoding="utf-8").write(text); os.replace(tmp, sysfile)
+    st = {"tag": tag, "session": session_name(tag), "started": datetime.datetime.now().isoformat(timespec="seconds"),
+          "model": c["model"], "effort": c["effort"], "folder": c["folder"], "state": "starting"}
+    json.dump(st, open(os.path.join(STATE, f"{tag}.json"), "w"))
+    r = tmux(*cmd)
+    if r.returncode != 0:
+        st["state"] = "failed"; json.dump(st, open(os.path.join(STATE, f"{tag}.json"), "w"))
+        sys.exit(f"FAILED TO START: tmux said {(r.stderr or r.stdout).strip()[-200:]}")
+    for _ in range(int(os.environ.get("PM_PROOF_SECONDS", "15"))):   # proof: the session is still there and runs claude
+        time.sleep(1)
+        try:
+            cur = tmux("list-panes", "-t", "=" + session_name(tag), "-F", "#{pane_current_command}").stdout.split()
+        except Exception:
+            cur = []
+        if any("claude" in x for x in cur):
+            time.sleep(int(os.environ.get("PM_TRUST_WAIT", "4")))   # the trust question appears a moment after launch
+            try:
+                pane = tmux("capture-pane", "-p", "-t", "=" + session_name(tag) + ":").stdout
+            except Exception:
+                pane = ""
+            if "trust this folder" in pane or "Yes, I trust" in pane:
+                st["state"] = "waiting-trust"; json.dump(st, open(os.path.join(STATE, f"{tag}.json"), "w"))
+                print(f"STARTED BUT WAITING: the {c['name']} PM is at Claude Code's 'trust this folder' question for {c['folder']}. "
+                      f"It does nothing until he answers once: tmux attach -t {session_name(tag)}, choose 'Yes, I trust this folder'.")
+                return
+            st["state"] = "running"; json.dump(st, open(os.path.join(STATE, f"{tag}.json"), "w"))
+            print(f"STARTED: the {c['name']} PM runs in tmux `{session_name(tag)}` ({c['model']} {c['effort']}). "
+                  f"Open it with: tmux attach -t {session_name(tag)}")
+            return
+        if not session_up(tag):
+            break
+    st["state"] = "failed"; json.dump(st, open(os.path.join(STATE, f"{tag}.json"), "w"))
+    sys.exit(f"FAILED TO ARRIVE: tmux `{session_name(tag)}` is not running claude. Look with: tmux attach -t {session_name(tag)}")
+
+
+def pane_busy(tag):
+    """True if the Beta's pane shows it mid-turn (Claude Code prints 'esc to interrupt' while working)."""
+    try:
+        t = tmux("capture-pane", "-p", "-t", "=" + session_name(tag) + ":").stdout
+    except Exception:
+        return True
+    return "esc to interrupt" in "\n".join(t.splitlines()[-15:])
+
+
+def nudge(tag):
+    """Wake an idle Beta so it reads its inbox now. Returns 'nudged', 'busy' (it will see the task at turn end) or 'off'.
+    The ONE case where Alpha types into a Beta's window (his word, 2026); PM_NUDGE=0 turns it off."""
+    if os.environ.get("PM_NUDGE", "1") == "0":
+        return "off"
+    if pane_busy(tag):
+        return "busy"
+    target = "=" + session_name(tag) + ":"
+    tmux("send-keys", "-t", target, "-l", f"New task in your inbox from the General PM: run {REPO}/bin/pm inbox")
+    tmux("send-keys", "-t", target, "Enter")
+    return "nudged"
+
+
+def cmd_new(tag, folder, name, work):
+    if jpm.actor() != jpm.GENERAL:
+        sys.exit("Only the General PM (Alpha) creates Betas.")
+    if not jpm.TAG_RE.match(tag) or tag == jpm.GENERAL:
+        sys.exit(f"'{tag}' is not a valid tag (lowercase letters, digits, dashes; 2 to 24 characters; not 'general').")
+    folder = os.path.expanduser(folder)
+    if not os.path.isdir(folder):
+        sys.exit(f"The folder {folder} does not exist: nothing created.")
+    d = os.path.join(jpm.pm_dir(HOME), tag)
+    path = os.path.join(d, "role.md")
+    if os.path.exists(path):
+        sys.exit(f"{path} already exists: nothing changed.")
+    name = name or tag.capitalize()
+    os.makedirs(d, exist_ok=True)
+    open(path, "w", encoding="utf-8").write(f"""---
+name: {name}
+folder: {folder}
+model: sonnet
+effort: medium
+active: no
+work: {one_line(work) or name}
+decisions: {folder}/docs/DECISIONS.md
+status: {folder}/docs/STATUS.md
+plan: {folder}/docs/PLAN.md
+ids: {tag[0].upper()}
+team: alpha-planner, alpha-builder, alpha-maker, alpha-researcher, alpha-reviewer, alpha-verifier
+---
+# {name} PM
+
+You are the {name} PM (a Beta). Yours: everything in `{folder}`.
+Not yours: other clients' projects and the Alpha system itself (Alpha keeps that).
+
+## Your memory
+- Decisions, status and plan live in the three files named in the header above; create them on first use.
+- Read the project's own README or handover file first if it has one.
+
+## Who does what
+- `alpha-builder` builds, `alpha-maker` writes, `alpha-researcher` finds facts, `alpha-reviewer` checks risk,
+  `alpha-planner` plans a new component (T3), `alpha-verifier` checks every finished job. These are your Gamma agents.
+
+## Client rules
+- Staging before production. Deploys, DNS, pushes and real money are hard stops (the owner's yes).
+""")
+    print(f"CREATED: {path} (inactive). Fill in the decisions/status/plan paths if the project already has them, "
+          f"then on the owner's yes set 'active: yes' and assign a task: bin/pm assign {tag} \"<task>\" --done \"<done when>\"")
+
+
+def one_line(x):
+    return re.sub(r"\s+", " ", (x or "")).strip()
+
+
+class inbox_lock:
+    def __init__(self, tag):
+        os.makedirs(STATE, exist_ok=True)
+        self.f = open(os.path.join(STATE, f"{tag}.inbox.lock"), "w")
+    def __enter__(self):
+        fcntl.flock(self.f, fcntl.LOCK_EX); return self
+    def __exit__(self, *a):
+        self.f.close()
+
+
+def cmd_assign(tag, task, done, brief):
+    c = get(tag)
+    if jpm.actor() != jpm.GENERAL:
+        sys.exit(f"Only the General PM (Alpha) hands tasks down; you are the {jpm.actor()} PM.")
+    if not jpm.on(HOME):
+        sys.exit("Client PMs are off (state/use.clientpms absent): nothing assigned. Do the task as a normal loop.")
+    if not jpm.active(c):
+        sys.exit(f"The {tag} PM is not active ('active: no' in {c['role_file']}): nothing assigned.")
+    task, done = one_line(task), one_line(done)
+    if not task or not done:
+        sys.exit('Give the task and what done means: pm assign <client> "<task>" --done "<done when>"')
+    if brief and not os.path.exists(os.path.join(HOME, brief) if not os.path.isabs(brief) else brief):
+        sys.exit(f"The brief {brief} does not exist: nothing assigned.")
+    env = dict(os.environ); env.pop("PM_TAG", None)
+    r = subprocess.run([sys.executable, os.path.join(REPO, "bin", "loop"), "add", task, "--done", done, "--project", tag,
+                        "--pm", tag, "--kind", "order", "--next", f"in the {tag} PM's inbox"],
+                       capture_output=True, text=True, env=env, timeout=30)
+    m = re.search(r"Item #(\d+) added", r.stdout)
+    if r.returncode != 0 or not m:
+        sys.exit("Nothing assigned: bin/loop said " + one_line(r.stderr or r.stdout)[-200:])
+    n = m.group(1)
+    path = jpm.inbox_path(HOME, tag)
+    entry = (f"\n## #{n} | new | {datetime.datetime.now():%Y-%m-%d %H:%M}\nTask: {task}\nDone when: {done}\n"
+             + (f"Brief: {brief}\n" if brief else "")
+             + f"Loop: #{n}, tagged {tag}, kind order. From: the General PM (Alpha).\n"
+             f"Take it with `{REPO}/bin/pm inbox --take {n}`, then work it like any order: size it (T0 to T3), hand it to "
+             f"your team, close it only after a verifier PASS (`{REPO}/bin/loop done {n}`).\n")
+    try:
+        with inbox_lock(tag):
+            new_file = not os.path.exists(path)
+            with open(path, "a", encoding="utf-8") as f:
+                if new_file:
+                    f.write(f"# Inbox of the {c['name']} PM\nTasks handed down by the General PM (Alpha). Written only by "
+                            "`bin/pm assign`; mark each one taken with `bin/pm inbox --take <item>`.\n")
+                f.write(entry)
+    except Exception as e:
+        sys.exit(f"Item #{n} was added, but writing the inbox failed ({type(e).__name__}): tell the {tag} PM by hand, or retry.")
+    print(f"ASSIGNED: item #{n} to the {c['name']} PM (loop tagged {tag}; task written to {path}).")
+    if session_up(tag):
+        how = nudge(tag)
+        print(f"The {c['name']} PM is running (tmux `{session_name(tag)}`). " + {
+            "nudged": "It was idle, so I woke it: it reads its inbox now.",
+            "busy": "It is mid-turn: it sees the task when its turn ends.",
+            "off": "Waking is off (PM_NUDGE=0): it sees the task at its next message."}[how])
+    else:
+        print(f"The {c['name']} PM is NOT running. It reads its inbox when it starts. To start it (the owner's yes first): bin/pm start {tag}")
+    if os.path.exists(os.path.join(HOME, "STOP")):
+        print("Note: the STOP file is set, so no PM can be started now.")
+
+
+def cmd_inbox(tag, take):
+    who = jpm.actor()
+    if who != jpm.GENERAL:
+        if tag and tag != who:
+            sys.exit(f"You are the {who} PM: you read only your own inbox.")
+        tag = who
+    if not tag:
+        for t in jpm.clients(HOME):
+            new = [e for e in jpm.inbox(HOME, t) if e["state"] == "new"]
+            print(f"{t}: {len(new)} not taken" + (" (#" + ", #".join(e["item"] for e in new) + ")" if new else ""))
+        return
+    get(tag)
+    path = jpm.inbox_path(HOME, tag)
+    if take:
+        if who != tag:
+            sys.exit(f"Only the {tag} PM itself marks its tasks taken.")
+        with inbox_lock(tag):
+            try:
+                text = open(path, encoding="utf-8").read()
+            except FileNotFoundError:
+                sys.exit("Your inbox is empty.")
+            pat = re.compile(rf"^## #{re.escape(take)} \| new \| (.*)$", re.M)
+            if not pat.search(text):
+                sys.exit(f"No task #{take} waiting in your inbox (already taken, or never assigned).")
+            text = pat.sub(lambda m: f"## #{take} | taken | {m.group(1)}, taken {datetime.datetime.now():%Y-%m-%d %H:%M}", text, count=1)
+            tmp = path + ".tmp"; open(tmp, "w", encoding="utf-8").write(text); os.replace(tmp, path)
+        print(f"Task #{take} marked taken. Put it in your status file and work it.")
+        return
+    es = jpm.inbox(HOME, tag)
+    new = [e for e in es if e["state"] == "new"]
+    if not es:
+        print("Inbox empty."); return
+    print(f"Inbox of the {tag} PM: {len(new)} not taken, {len(es) - len(new)} taken. Text is from the General PM.")
+    try:
+        text = open(path, encoding="utf-8").read()
+    except Exception:
+        text = ""
+    for m in jpm.INBOX_RE.finditer(text):
+        if m.group(2) == "new":
+            nxt = jpm.INBOX_RE.search(text, m.end())
+            print(text[m.start(): nxt.start() if nxt else len(text)].rstrip())
+
+
+def stop_hook():
+    """Stop hook in client PM sessions (pm/settings-pm.json): when a task from the General PM waits untaken, keep the PM
+    going once per task so it picks it up. Silent everywhere else; never fails a session."""
+    try:
+        tag = (os.environ.get("PM_TAG") or "").strip().lower()
+        try: hook = json.loads(sys.stdin.read() or "{}")
+        except Exception: hook = {}
+        if not tag or tag == jpm.GENERAL or not jpm.on(HOME) or hook.get("stop_hook_active"):
+            return
+        new = [e for e in jpm.inbox(HOME, tag) if e["state"] == "new"]
+        mark = os.path.join(STATE, f"{tag}.inbox-nudged.json")
+        try: done = set(json.load(open(mark)))
+        except Exception: done = set()
+        fresh = [e for e in new if e["item"] not in done]
+        if not fresh:
+            return
+        os.makedirs(STATE, exist_ok=True)
+        json.dump(sorted(done | {e["item"] for e in fresh}), open(mark, "w"))
+        items = "; ".join(f"#{e['item']} {e['task'][:80]}" for e in fresh)
+        print(json.dumps({"decision": "block", "reason": f"New task in your inbox from the General PM: {items}. "
+                          f"Run {REPO}/bin/pm inbox, take it (--take <item>), add it to your status file, and work it."}))
+    except Exception:
+        pass
+
+
+def main():
+    a = sys.argv[1:]
+    if not a or a[0] in ("-h", "--help"):
+        print(__doc__); return
+    cmd, rest = a[0], [x for x in a[1:] if not x.startswith("--")]
+    if cmd == "list": cmd_list()
+    elif cmd == "status": cmd_status()
+    elif cmd == "overview": cmd_overview("--fast" in a)
+    elif cmd == "prompt" and rest: print(combined(get(rest[0])), end="")
+    elif cmd == "start" and rest: cmd_start(rest[0], "--dry-run" in a, "--overnight" in a)
+    elif cmd == "assign":
+        p = __import__("argparse").ArgumentParser(prog="pm assign")
+        p.add_argument("client"); p.add_argument("task"); p.add_argument("--done", required=True); p.add_argument("--brief")
+        x = p.parse_args(a[1:]); cmd_assign(x.client, x.task, x.done, x.brief)
+    elif cmd == "new":
+        p = __import__("argparse").ArgumentParser(prog="pm new")
+        p.add_argument("project"); p.add_argument("--dir", required=True); p.add_argument("--name"); p.add_argument("--work", default="")
+        x = p.parse_args(a[1:]); cmd_new(x.project, x.dir, x.name, x.work)
+    elif cmd == "inbox":
+        if "--stop-hook" in a:
+            return stop_hook()
+        p = __import__("argparse").ArgumentParser(prog="pm inbox")
+        p.add_argument("client", nargs="?"); p.add_argument("--take")
+        x = p.parse_args(a[1:]); cmd_inbox(x.client, x.take)
+    else:
+        sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    main()
